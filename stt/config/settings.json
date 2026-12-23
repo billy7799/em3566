@@ -1,0 +1,5 @@
+{
+  "device": "plughw:CARD=Array,DEV=0",
+  "vad_sensitivity": 5,
+  "vad_silence_ms": 450
+}

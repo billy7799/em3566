@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=실시간 STT
+Comment=녹음 장치를 선택하고 CPU SenseVoice로 한국어 전사
+Exec=/home/linaro/.local/bin/em3566-realtime-stt
+Icon=audio-input-microphone-symbolic
+Terminal=false
+StartupNotify=false
+Categories=AudioVideo;Audio;

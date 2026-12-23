@@ -1,0 +1,49 @@
+#!/usr/bin/python3
+"""Open EM3566's local CPU STT demo from the Xfce desktop."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+SD_UUID = "88c7c063-bde2-4474-a5d8-ca3521005421"
+
+
+def find_app():
+    result = subprocess.run(
+        ["findmnt", "--json", "--noheadings", "--output", "TARGET", "--source", f"UUID={SD_UUID}"],
+        capture_output=True, text=True, timeout=4,
+    )
+    for mount in json.loads(result.stdout or "{}").get("filesystems", []):
+        app = Path(mount["target"]) / "xvf3800-stt/run-xvf3800-stt-gui.py"
+        if app.is_file():
+            return app
+    return None
+
+
+def main():
+    try:
+        app = find_app()
+        if app is None:
+            device = Path("/dev/disk/by-uuid") / SD_UUID
+            if device.exists():
+                subprocess.run(["udisksctl", "mount", "-b", str(device.resolve()),
+                                "--no-user-interaction"], capture_output=True, timeout=10)
+                app = find_app()
+        if app is None:
+            raise OSError("STT가 설치된 microSD를 열 수 없습니다. 카드 연결과 마운트 상태를 확인해 주세요.")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("실시간 STT 실행 오류", str(error))
+        root.destroy()
+        return 1
+
+    os.chdir(app.parent)
+    os.execv(sys.executable, [sys.executable, str(app)])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

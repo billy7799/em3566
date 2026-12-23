@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=DX-M1 카메라 검출
+Comment=USB 카메라의 사람·사물을 검출해 HDMI로 미리보기
+Exec=/home/linaro/.local/bin/em3566-dxm1-camera
+Icon=camera-video-symbolic
+Terminal=false
+StartupNotify=false
+Categories=AudioVideo;Video;

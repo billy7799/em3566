@@ -1,0 +1,385 @@
+diff --git a/src/cpp_example/common/processors/anchorless_dfl_detection_postprocessor.hpp b/src/cpp_example/common/processors/anchorless_dfl_detection_postprocessor.hpp
+index 7da3635..070856d 100644
+--- a/src/cpp_example/common/processors/anchorless_dfl_detection_postprocessor.hpp
++++ b/src/cpp_example/common/processors/anchorless_dfl_detection_postprocessor.hpp
+@@ -170,6 +170,8 @@ public:
+         return oss.str();
+     }
+ 
++    void set_npu_class_logits(bool enabled) { npu_class_logits_ = enabled; }
++
+     int get_input_width() const { return input_width_; }
+     int get_input_height() const { return input_height_; }
+     float get_score_threshold() const { return score_threshold_; }
+@@ -189,6 +191,7 @@ private:
+     std::vector<std::string> class_names_;
+     bool is_ort_configured_;
+     AnchorlessCpuDecodeMode cpu_mode_;
++    bool npu_class_logits_ = false;
+     std::vector<std::string> cpu_output_names_;
+     std::vector<std::string> npu_output_names_;
+     std::map<int, std::vector<std::pair<int,int>>> anchors_by_strides_;
+@@ -216,12 +219,14 @@ private:
+     bool find_best_class(const float* cls_data, int num_grid, int sp,
+                          int& max_cls, float& max_conf) const {
+         max_cls  = -1;
+-        max_conf = score_threshold_;
++        max_conf = -std::numeric_limits<float>::infinity();
+         for (int c = 0; c < num_classes_; ++c) {
+-            float conf = cls_data[c * num_grid + sp];
+-            if (conf > max_conf) { max_conf = conf; max_cls = c; }
++            const float value = cls_data[c * num_grid + sp];
++            if (value > max_conf) { max_conf = value; max_cls = c; }
+         }
+-        return max_cls != -1;
++        if (max_cls == -1) return false;
++        if (npu_class_logits_) max_conf = sigmoid(max_conf);
++        return max_conf > score_threshold_;
+     }
+ 
+     // ---- NPU decode: per-stride grid decoding ----
+diff --git a/src/cpp_example/common/processors/yolo_detection_postprocessor.hpp b/src/cpp_example/common/processors/yolo_detection_postprocessor.hpp
+index fcf7175..e5e4e1f 100644
+--- a/src/cpp_example/common/processors/yolo_detection_postprocessor.hpp
++++ b/src/cpp_example/common/processors/yolo_detection_postprocessor.hpp
+@@ -167,6 +167,8 @@ public:
+ 
+     std::string getModelName() const override { return "YOLO"; }
+ 
++    void setNpuClassLogits(bool enabled) { impl_.set_npu_class_logits(enabled); }
++
+ private:
+     LegacyPostProcess impl_;
+ };
+diff --git a/src/cpp_example/common/runner/async_detection_runner.hpp b/src/cpp_example/common/runner/async_detection_runner.hpp
+index cfc27c0..76d669f 100644
+--- a/src/cpp_example/common/runner/async_detection_runner.hpp
++++ b/src/cpp_example/common/runner/async_detection_runner.hpp
+@@ -116,6 +116,9 @@ private:
+ public:
+     explicit SafeQueue(size_t max_size = ASYNC_MAX_QUEUE_SIZE) : max_size_(max_size) {}
+ 
++    // Configured before the producer and consumer start.
++    void setCapacity(size_t max_size) { max_size_ = max_size; }
++
+     bool push(T item) {
+         std::unique_lock<std::mutex> lock(mutex_);
+         while (queue_.size() >= max_size_ && !stopped_.load(std::memory_order_relaxed)) {
+@@ -166,6 +169,7 @@ struct AsyncUserData {
+     std::chrono::high_resolution_clock::time_point submit_ts{};  // For inference time measurement
+     std::string source_bin_path{};  // Original velodyne .bin path for multi-view viz (SFA3D 3D detection)
+     uint64_t frame_index = 0;  // Monotonic submit order; used for in-order display reordering
++    std::chrono::steady_clock::time_point capture_ts{};
+ 
+     AsyncUserData() = default;
+     AsyncUserData(const AsyncUserData&) = default;
+@@ -187,6 +191,7 @@ struct AsyncResultDisplayArgs {
+     double t_postprocess = 0.0;
+     PreprocessContext ctx;
+     uint64_t frame_index = 0;  // Monotonic submit order, for in-order display
++    std::chrono::steady_clock::time_point capture_ts{};
+     AsyncResultDisplayArgs() = default;
+     AsyncResultDisplayArgs(const AsyncResultDisplayArgs&) = default;
+     AsyncResultDisplayArgs& operator=(const AsyncResultDisplayArgs&) = default;
+@@ -228,6 +233,20 @@ public:
+         }
+         dxapp::resolveAndValidateModel(args.modelPath, argv[0]);
+         validateArguments(args);
++        const bool low_latency = args.drop_frames && !args.saveMode && !args.no_display &&
++                                 (args.cameraIndex >= 0 || !args.rtspUrl.empty());
++        const bool camera_timing = low_latency && std::getenv("DXAPP_CAMERA_TIMING");
++        const bool camera_tuned = low_latency && std::getenv("DXAPP_CAMERA_TUNED");
++        display_pump_.configureLiveCamera(camera_timing, camera_tuned);
++        if (camera_tuned) {
++            cv::setNumThreads(2);
++            display_pump_.setInitialWindowSize(1280, 720);
++            if (!display_pump_.warmLivePreview()) return 1;
++        }
++        if (low_latency) {
++            metrics_.max_inflight = 2;
++            display_queue_.setCapacity(2);
++        }
+ 
+         // Reconstruct command line for run_info.txt
+         std::string command_line;
+@@ -380,8 +399,6 @@ public:
+             std::cout << "Processing... Only FPS will be displayed." << std::endl;
+         }
+ 
+-        cv::Mat display_image;
+-
+         // Start display thread (render + save in background; imshow on main thread)
+         std::thread displayThr([this, &visualizer, &args, &writer]() {
+             displayThread(*visualizer, args.no_display, args.saveMode, writer);
+@@ -394,6 +411,7 @@ public:
+             return onAsyncInferenceComplete(outputs, user_data, *postprocessor);
+         });
+ 
++        display_pump_.cameraStreamStarted();
+         auto s_time = std::chrono::high_resolution_clock::now();
+         int last_job_id = -1;
+         int images_per_loop = is_image ? static_cast<int>(imageFiles.size()) : 0;
+@@ -452,7 +470,6 @@ public:
+                         metrics_.sum_preprocess += std::chrono::duration<double, std::milli>(t_pre_end - t_pre_start).count();
+                     }
+                     // Prepare display image from original
+-                    dxapp::displayResize(img, display_image, SHOW_WINDOW_SIZE_W, SHOW_WINDOW_SIZE_H);
+ 
+                     // Copy to pre-allocated buffer (convert to float if needed)
+                     auto& buf = input_buffers[buffer_index % ASYNC_BUFFER_SIZE];
+@@ -490,9 +507,14 @@ public:
+                     auto readFrame = [&video](cv::Mat& f) { return readFrameInterruptible(video, f); };
+                     cv::Mat frame;
+                     while (running_ && !g_interrupted()) {
++                        if (low_latency) {
++                            metrics_.waitForSlot();
++                            if (!running_ || g_interrupted()) break;
++                        }
+                         auto t_read_start = std::chrono::high_resolution_clock::now();
+                         if (!readFrame(frame)) break;
+                         auto t_read_end = std::chrono::high_resolution_clock::now();
++                        const auto captured_at = std::chrono::steady_clock::now();
+                         PreprocessContext ctx;
+                         cv::Mat preprocessed;
+                         // Preprocess original video frame so ctx.original_* are correct
+@@ -504,16 +526,13 @@ public:
+                             metrics_.sum_read += std::chrono::duration<double, std::milli>(t_read_end - t_read_start).count();
+                             metrics_.sum_preprocess += std::chrono::duration<double, std::milli>(t_pre_end - t_pre_start).count();
+                         }
+-                        // Prepare display image from original frame
+-                        dxapp::displayResize(frame, display_image, SHOW_WINDOW_SIZE_W, SHOW_WINDOW_SIZE_H);
+-
+                         auto& buf = input_buffers[buffer_index % ASYNC_BUFFER_SIZE];
+                         copyToInputBuffer(buf, preprocessed, is_float_input, is_nhwc);
+ 
+                         // Use the original video frame (not the resized display image)
+                         auto ud = std::make_unique<AsyncUserData>(AsyncUserData{frame.clone(), ctx, "", {}});
+-                        // Back-pressure: wait for available slot
+-                        metrics_.waitForSlot();
++                        ud->capture_ts = captured_at;
++                        if (!low_latency) metrics_.waitForSlot();
+                         updateInflightMetrics();
+ 
+                         ud->submit_ts = std::chrono::high_resolution_clock::now();
+@@ -698,6 +717,7 @@ private:
+         display_args.ctx = ud->ctx;
+         display_args.save_path = std::move(ud->save_path);
+         display_args.frame_index = ud->frame_index;
++        display_args.capture_ts = ud->capture_ts;
+ 
+         display_queue_.push(std::move(display_args));
+         auto guard = std::unique_ptr<AsyncUserData>{ud};
+@@ -970,7 +990,7 @@ private:
+             // Mat, freshly allocated per call, so a refcount bump is safe and the
+             // former .clone() was a full pixel copy for nothing.
+             if (!no_display && !result_frame.empty()) {
+-                display_pump_.offer(result_frame);
++                display_pump_.offer(result_frame, args.capture_ts);
+             }
+         };
+ 
+@@ -1059,6 +1079,12 @@ private:
+                 std::cout << "   dropped (stale): " << display_pump_.dropped();
+             }
+             std::cout << std::endl;
++            if (display_pump_.frameAgeSamples() > 0) {
++                std::cout << " Read to GUI      : " << std::fixed << std::setprecision(1)
++                          << display_pump_.avgFrameAgeMs() << " ms avg, "
++                          << display_pump_.maxFrameAgeMs() << " ms max ("
++                          << display_pump_.frameAgeSamples() << " frames)" << std::endl;
++            }
+         }
+         std::cout << "--------------------------------------------------" << std::endl;
+         std::cout << " * Async: turnaround latency (submit to callback)" << std::endl;
+diff --git a/src/cpp_example/common/utility/display_pump.hpp b/src/cpp_example/common/utility/display_pump.hpp
+index 3ea5206..cbc3c07 100644
+--- a/src/cpp_example/common/utility/display_pump.hpp
++++ b/src/cpp_example/common/utility/display_pump.hpp
+@@ -48,6 +48,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
+ #include <condition_variable>
+ #include <cstdlib>
+ #include <cstring>
+@@ -163,7 +164,7 @@ public:
+      * Drop mode (setDropStale(true)): never blocks; a pending frame is discarded
+      * and counted -- showing the newest frame beats showing a backlog.
+      */
+-    void offer(const cv::Mat& frame) {
++    void offer(const cv::Mat& frame, std::chrono::steady_clock::time_point capture = {}) {
+         if (!gui_available_) return;   // headless: nothing will ever show it
+         if (frame.empty() || stopped_.load(std::memory_order_acquire)) return;
+         std::unique_lock<std::mutex> lock(mutex_);
+@@ -178,6 +179,7 @@ public:
+             }
+         }
+         pending_ = frame;  // refcount bump only
++        pending_capture_ = capture;
+         has_pending_ = true;
+         frame_ready_.notify_one();
+     }
+@@ -203,6 +205,25 @@ public:
+      * @return false if the user asked to quit ('q' / ESC) or closed the window.
+      *         Once false, it stays false.
+      */
++    void configureLiveCamera(bool timing, bool tuned) {
++        camera_timing_ = timing;
++        max_camera_age_ms_ = tuned ? 350.0 : 0.0;
++        launch_epoch_ = std::chrono::steady_clock::now();
++    }
++
++    bool warmLivePreview() {
++        if (!gui_available_) return true;
++        const auto start = std::chrono::steady_clock::now();
++        cv::Mat blank(720, 1280, CV_8UC3, cv::Scalar(0, 0, 0));
++        if (!showFrame(blank, false) || !pumpEvents()) return false;
++        if (camera_timing_) {
++            std::fprintf(stderr, "[CAMERA_WARM] %.3f\n", cameraMilliseconds(start));
++        }
++        return true;
++    }
++
++    void cameraStreamStarted() { stream_epoch_ = std::chrono::steady_clock::now(); }
++
+     bool pump() {
+         // Headless: do nothing, but report "no quit requested". Returning false
+         // here would be read by runPipelineWithDisplay() as the user quitting
+@@ -211,6 +232,7 @@ public:
+         if (stopped_.load(std::memory_order_acquire)) return false;
+ 
+         cv::Mat frame;
++        std::chrono::steady_clock::time_point capture{};
+         const auto now = std::chrono::steady_clock::now();
+         {
+             std::lock_guard<std::mutex> lock(mutex_);
+@@ -220,6 +242,7 @@ public:
+                              (now - last_show_) >= min_interval_;
+             if (has_pending_ && due) {
+                 frame = std::move(pending_);
++                capture = pending_capture_;
+                 pending_ = cv::Mat();
+                 has_pending_ = false;
+                 last_show_ = now;
+@@ -227,13 +250,38 @@ public:
+         }
+         if (!frame.empty()) slot_free_.notify_all();   // producer may offer the next one
+ 
++        const auto before_show = std::chrono::steady_clock::now();
++        const bool timed_frame = !frame.empty() && capture != std::chrono::steady_clock::time_point{};
++        if (timed_frame && max_camera_age_ms_ > 0 && cameraMilliseconds(capture) > max_camera_age_ms_) {
++            dropped_.fetch_add(1, std::memory_order_relaxed);
++            frame.release();
++        }
+         if (!frame.empty() && !showFrame(frame)) return false;
++        const auto after_show = std::chrono::steady_clock::now();
+ 
+         // Nothing on screen yet: no window exists, so there are no events to
+         // pump and no window property to interrogate.
+         if (!window_created_) return true;
+ 
+-        return pumpEvents();
++        const bool keep_going = pumpEvents();
++        if (!frame.empty() && capture != std::chrono::steady_clock::time_point{}) {
++            const double age_ms = std::chrono::duration<double, std::milli>(
++                std::chrono::steady_clock::now() - capture).count();
++            if (camera_timing_) {
++                std::fprintf(stderr, "[CAMERA_FRAME] %.3f %.3f %.3f %.3f %.3f\n",
++                             cameraMilliseconds(stream_epoch_), age_ms,
++                             std::chrono::duration<double, std::milli>(before_show - capture).count(),
++                             std::chrono::duration<double, std::milli>(after_show - before_show).count(),
++                             cameraMilliseconds(after_show));
++                if (frame_age_samples_ == 0) {
++                    std::fprintf(stderr, "[CAMERA_FIRST] %.3f\n", cameraMilliseconds(launch_epoch_));
++                }
++            }
++            ++frame_age_samples_;
++            sum_frame_age_ms_ += age_ms;
++            max_frame_age_ms_ = std::max(max_frame_age_ms_, age_ms);
++        }
++        return keep_going;
+     }
+ 
+     /** Stop the pump. Idempotent; subsequent pump() calls return false. */
+@@ -294,6 +342,13 @@ public:
+     /** Frames actually shown. */
+     int shown() const { return shown_.load(std::memory_order_relaxed); }
+ 
++    // Read after the GUI loop has finished.
++    int frameAgeSamples() const { return frame_age_samples_; }
++    double avgFrameAgeMs() const {
++        return frame_age_samples_ ? sum_frame_age_ms_ / frame_age_samples_ : 0.0;
++    }
++    double maxFrameAgeMs() const { return max_frame_age_ms_; }
++
+     /** Frames superseded before they could be shown (healthy, not an error). */
+     int dropped() const { return dropped_.load(std::memory_order_relaxed); }
+ 
+@@ -312,7 +367,12 @@ public:
+     void setInitialWindowSize(int w, int h) { win_w_ = w; win_h_ = h; }
+ 
+ private:
+-    bool showFrame(const cv::Mat& frame) {
++    static double cameraMilliseconds(std::chrono::steady_clock::time_point from) {
++        return std::chrono::duration<double, std::milli>(
++                   std::chrono::steady_clock::now() - from).count();
++    }
++
++    bool showFrame(const cv::Mat& frame, bool count = true) {
+         if (!window_created_) {
+             prepareGuiBackend();
+             try {
+@@ -354,7 +414,7 @@ private:
+             sum_show_ms_.load(std::memory_order_relaxed) +
+                 std::chrono::duration<double, std::milli>(t1 - t0).count(),
+             std::memory_order_relaxed);
+-        shown_.fetch_add(1, std::memory_order_relaxed);
++        if (count) shown_.fetch_add(1, std::memory_order_relaxed);
+         return true;
+     }
+ 
+@@ -409,6 +469,7 @@ private:
+     std::condition_variable frame_ready_;  // a frame was offered
+     std::atomic<bool> drop_stale_{false};  // --drop-frames; default lossless
+     cv::Mat pending_;
++    std::chrono::steady_clock::time_point pending_capture_{};
+     bool has_pending_ = false;
+     std::chrono::steady_clock::time_point last_show_{};
+     // Last time a producer was told to render a preview. Independent of
+@@ -418,6 +479,13 @@ private:
+ 
+     // Touched only by the pump thread.
+     bool window_created_ = false;
++    bool camera_timing_ = false;
++    double max_camera_age_ms_ = 0.0;
++    std::chrono::steady_clock::time_point launch_epoch_{};
++    std::chrono::steady_clock::time_point stream_epoch_{};
++    int frame_age_samples_ = 0;
++    double sum_frame_age_ms_ = 0.0;
++    double max_frame_age_ms_ = 0.0;
+     bool probed_ = false;
+     bool prop_supported_ = true;
+     int win_w_ = 0;
+diff --git a/src/cpp_example/object_detection/yolo11/yolo11-n_640x640/factory/yolo11-n_640x640_factory.hpp b/src/cpp_example/object_detection/yolo11/yolo11-n_640x640/factory/yolo11-n_640x640_factory.hpp
+index 8238910..8ae8be2 100644
+--- a/src/cpp_example/object_detection/yolo11/yolo11-n_640x640/factory/yolo11-n_640x640_factory.hpp
++++ b/src/cpp_example/object_detection/yolo11/yolo11-n_640x640/factory/yolo11-n_640x640_factory.hpp
+@@ -34,13 +34,16 @@ public:
+ 
+     PostprocessorPtr<DetectionResult> createPostprocessor(
+         int input_width, int input_height, bool is_ort_configured = false) override {
+-        return std::make_unique<YOLOv11Postprocessor>(
++        auto postprocessor = std::make_unique<YOLOv11Postprocessor>(
+             input_width, input_height,
+             score_threshold_, nms_threshold_,
+             is_ort_configured,
+             num_classes_,
+             class_names_
+         );
++        // The selected DX-COM 2.5.0 Q-Lite artifact exposes raw classification logits.
++        postprocessor->setNpuClassLogits(true);
++        return postprocessor;
+     }
+ 
+     VisualizerPtr<DetectionResult> createVisualizer() override {
